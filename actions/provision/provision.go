@@ -6,18 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
+	"sort"
 	"strings"
 
 	"github.com/launchrctl/keyring"
 	"github.com/launchrctl/launchr/pkg/action"
 	"github.com/plasmash/plasmactl-auth/pkg/auth"
 	"github.com/plasmash/plasmactl-node/internal/allocator"
-	"github.com/plasmash/plasmactl-platform/pkg/provisioner"
 	"github.com/plasmash/plasmactl-node/pkg/node"
 	"github.com/plasmash/plasmactl-platform/pkg/dns"
 	"github.com/plasmash/plasmactl-platform/pkg/graph"
+	"github.com/plasmash/plasmactl-platform/pkg/provisioner"
 	"github.com/plasmash/plasmactl-platform/pkg/schema"
 	"gopkg.in/yaml.v3"
 )
@@ -176,7 +175,10 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 		return err
 	}
 
-	existingNodes := p.scanExistingNodes(nodesDir, pools)
+	existingNodes, err := p.scanExistingNodes(nodesDir, pools)
+	if err != nil {
+		return err
+	}
 	if len(existingNodes) > 0 {
 		p.Term().Info().Printfln("Found %d existing nodes to import", len(existingNodes))
 	}
@@ -510,22 +512,26 @@ func resolveDNSCredsV2(ctx context.Context, platform schema.Platform, platformDi
 	}
 }
 
-// hostnameIndexRe matches the trailing numeric index from hostnames like "myenv-control-001"
-var hostnameIndexRe = regexp.MustCompile(`-(\d+)$`)
-
 // scanExistingNodes reads node YAML files from nodesDir and builds ExistingNode
-// entries for nodes that have a provider_metadata.server_id. This enables TF
-// import blocks to adopt existing resources without persistent state.
-func (p *Provision) scanExistingNodes(nodesDir string, pools []provisioner.PoolSpec) []provisioner.ExistingNode {
+// entries for the machines that already exist, so TF import blocks adopt them
+// instead of ordering replacements.
+//
+// The pool comes from the node's zones, never from its hostname. A platform
+// created under plasmactl v1 named its machines by hand, and the name does not
+// agree with the pool: a private v1 platform has example-prod-1234568-bastion in a pool
+// whose zones are ingress and mail, and example-dev-1234575-cognition on
+// cluster.control. actions/join already matches on zones; this used to parse
+// <envName>-<pool>-NNN and drop whatever did not fit the shape.
+//
+// And a node carrying a server id that cannot be placed is REFUSED, not
+// skipped. Dropping one silently removes it from ExistingNodes, which removes
+// its import block, which makes terraform plan to create a replacement for a
+// machine that is running. A node with no server id is a different case - it
+// has not been provisioned yet - and is reported and passed over.
+func (p *Provision) scanExistingNodes(nodesDir string, pools []provisioner.PoolSpec) ([]provisioner.ExistingNode, error) {
 	entries, err := os.ReadDir(nodesDir)
 	if err != nil {
-		return nil
-	}
-
-	// Build pool name lookup from hostname prefix pattern: <envName>-<pool>-NNN
-	poolNames := make(map[string]bool)
-	for _, pool := range pools {
-		poolNames[pool.Name] = true
+		return nil, nil
 	}
 
 	var existing []provisioner.ExistingNode
@@ -542,57 +548,71 @@ func (p *Provision) scanExistingNodes(nodesDir string, pools []provisioner.PoolS
 
 		// Only import nodes that have a provider server ID
 		if n.ProviderMetadata.ServerID == "" {
+			p.Term().Warning().Printfln(
+				"%s has no provider_metadata.server_id and will not be adopted", entry.Name())
 			continue
 		}
 
-		// Derive pool name and index from hostname: <envName>-<pool>-NNN
-		pool, index, ok := parseHostnamePool(n.Hostname, p.Name, poolNames)
-		if !ok {
-			p.Log().Debug("Cannot match node to pool", "hostname", n.Hostname)
-			continue
+		pool := poolForZones(n.Zones, pools)
+		if pool == "" {
+			return nil, fmt.Errorf(
+				"%s (%s, server %s) matches no pool: its zones are %v. "+
+					"It exists and cannot be placed, so provisioning would order a "+
+					"replacement for it rather than adopt it",
+				entry.Name(), n.Hostname, n.ProviderMetadata.ServerID, n.Zones)
 		}
 
 		existing = append(existing, provisioner.ExistingNode{
 			Pool:     pool,
-			Index:    index,
 			ImportID: n.ProviderMetadata.ServerID,
+			Hostname: n.Hostname,
 		})
 	}
 
-	return existing
+	// Index is positional inside its pool and must not move between runs, or an
+	// import block adopts a different machine than it did last time. Sorting on
+	// the server id gives an order that does not depend on filenames, on the
+	// directory, or on anything a human renamed. Same rule as actions/join.
+	sort.Slice(existing, func(i, j int) bool {
+		if existing[i].Pool != existing[j].Pool {
+			return existing[i].Pool < existing[j].Pool
+		}
+		return existing[i].ImportID < existing[j].ImportID
+	})
+	seen := make(map[string]int, len(pools))
+	for i := range existing {
+		existing[i].Index = seen[existing[i].Pool]
+		seen[existing[i].Pool]++
+	}
+
+	return existing, nil
 }
 
-// parseHostnamePool extracts pool name and 0-based index from a hostname.
-// Expected format: <envName>-<poolName>-NNN (e.g., "ski-dev-control-001")
-// Returns pool name, 0-based index, and whether parsing succeeded.
-func parseHostnamePool(hostname, envName string, validPools map[string]bool) (string, int, bool) {
-	prefix := envName + "-"
-	if !strings.HasPrefix(hostname, prefix) {
-		return "", 0, false
+// poolForZones returns the name of the pool whose zone set is exactly the
+// node's, or "" when none is. Exact rather than subset: two pools differing by
+// one zone are two different machines, and guessing between them is how an
+// import adopts the wrong server.
+func poolForZones(nodeZones []string, pools []provisioner.PoolSpec) string {
+	nodeSet := make(map[string]bool, len(nodeZones))
+	for _, z := range nodeZones {
+		nodeSet[z] = true
 	}
-
-	// Strip env prefix: "control-001"
-	rest := strings.TrimPrefix(hostname, prefix)
-
-	// Extract trailing index
-	match := hostnameIndexRe.FindStringSubmatch(rest)
-	if match == nil {
-		return "", 0, false
+	for _, pool := range pools {
+		if len(pool.Zones) != len(nodeSet) {
+			continue
+		}
+		ok := true
+		for _, z := range pool.Zones {
+			if !nodeSet[z] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return pool.Name
+		}
 	}
-
-	// Pool name is everything before the index
-	poolName := rest[:len(rest)-len(match[0])]
-	if !validPools[poolName] {
-		return "", 0, false
-	}
-
-	// Parse 1-based index → 0-based
-	idx, err := strconv.Atoi(match[1])
-	if err != nil || idx < 1 {
-		return "", 0, false
-	}
-
-	return poolName, idx - 1, true
+	return ""
 }
 
 // showProvisionImpact loads the platform graph and shows what components
