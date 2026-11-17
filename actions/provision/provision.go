@@ -303,19 +303,21 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 
 	// Generate node files
 	for _, server := range servers {
-		// Use provider-supplied private IP if available, otherwise allocate from CIDR
-		privateIP := server.PrivateIP
-		if privateIP == "" {
-			privateIP, err = ipAlloc.Allocate()
-			if err != nil {
-				return fmt.Errorf("failed to allocate private IP: %w", err)
-			}
+		// An adopted node already has a file, and that file holds things no
+		// provider reports: its disks, its resources, its labels, and above
+		// all its private IP. Read it before writing over it.
+		prev := loadExistingNode(nodesDir, server.Hostname)
+
+		privateIP, perr := resolvePrivateIP(server, prev, ipAlloc)
+		if perr != nil {
+			return perr
 		}
 
 		// Resolve zone list from pool
 		pool := poolsByName[server.Pool]
 
 		n := nodeFromServer(server, pool, privateIP)
+		mergePreserved(n, prev)
 
 		nodeFile := filepath.Join(nodesDir, server.Hostname+".yaml")
 		data, err := yaml.Marshal(n)
@@ -690,4 +692,94 @@ func nodeFromServer(server provisioner.ServerOutput, pool provisioner.PoolSpec, 
 	}
 	n.AddZoneLabels()
 	return n
+}
+
+// loadExistingNode reads a node file if it is there. A missing or unreadable
+// file is not an error: it means this machine is new, which is the common case
+// for every node but an adopted one.
+func loadExistingNode(nodesDir, hostname string) *node.Node {
+	if hostname == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(nodesDir, hostname+".yaml"))
+	if err != nil {
+		return nil
+	}
+	var n node.Node
+	if err := yaml.Unmarshal(data, &n); err != nil {
+		return nil
+	}
+	return &n
+}
+
+// resolvePrivateIP decides a node's private address, in order:
+//
+//  1. what the provider reports, when it allocates private addressing itself;
+//  2. what the node file already says — and this is the load-bearing one.
+//     Dedibox private addressing is RPN, so the provider reports nothing, and
+//     allocating a fresh address for a machine that already has one would
+//     renumber a running node. Every etcd endpoint, every entry in
+//     machine_hosts and the private VIP are derived from these addresses;
+//  3. a new address from the CIDR, for a machine that is genuinely new.
+func resolvePrivateIP(server provisioner.ServerOutput, prev *node.Node, alloc *allocator.IPAllocator) (string, error) {
+	if server.PrivateIP != "" {
+		return server.PrivateIP, nil
+	}
+	if prev != nil && prev.Network.PrivateIP != "" {
+		return prev.Network.PrivateIP, nil
+	}
+	ip, err := alloc.Allocate()
+	if err != nil {
+		return "", fmt.Errorf("failed to allocate private IP: %w", err)
+	}
+	return ip, nil
+}
+
+// mergePreserved carries over the parts of an existing node file that no
+// provider can report, so re-running node:provision on an adopted platform
+// does not quietly drop them.
+//
+// disks is the one that would hurt most: storage_cluster_disk_count is summed
+// from it, so losing it tells Ceph the cluster has no disks.
+func mergePreserved(n *node.Node, prev *node.Node) {
+	if n == nil || prev == nil {
+		return
+	}
+	if len(n.Disks) == 0 {
+		n.Disks = prev.Disks
+	}
+	if len(n.Labels) == 0 {
+		n.Labels = prev.Labels
+	}
+	if n.Resources == (node.Resources{}) {
+		n.Resources = prev.Resources
+	}
+	if n.Network.FailoverIP == "" {
+		n.Network.FailoverIP = prev.Network.FailoverIP
+	}
+	if n.Network.PublicMAC == "" {
+		n.Network.PublicMAC = prev.Network.PublicMAC
+	}
+	if n.Network.PrivateMAC == "" {
+		n.Network.PrivateMAC = prev.Network.PrivateMAC
+	}
+	if n.Network.PublicIP == "" {
+		n.Network.PublicIP = prev.Network.PublicIP
+	}
+	if n.Network.PublicGateway == "" {
+		n.Network.PublicGateway = prev.Network.PublicGateway
+	}
+	if n.Network.PublicPrefix == 0 {
+		n.Network.PublicPrefix = prev.Network.PublicPrefix
+	}
+	if len(n.Zones) == 0 {
+		n.Zones = prev.Zones
+		n.AddZoneLabels()
+	}
+	if n.Machine == "" {
+		n.Machine = prev.Machine
+	}
+	if n.ProviderMetadata.ServerID == "" {
+		n.ProviderMetadata.ServerID = prev.ProviderMetadata.ServerID
+	}
 }

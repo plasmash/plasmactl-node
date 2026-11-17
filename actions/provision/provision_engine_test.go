@@ -1,7 +1,11 @@
 package provision
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/plasmash/plasmactl-node/pkg/node"
 
 	"github.com/plasmash/plasmactl-platform/pkg/provisioner"
 	"github.com/stretchr/testify/assert"
@@ -94,4 +98,101 @@ func TestNodeFromServer_NoMACsOnACloudVM(t *testing.T) {
 	)
 	assert.Empty(t, n.Network.PublicMAC)
 	assert.Empty(t, n.Network.PrivateMAC)
+}
+
+// Re-running node:provision on an adopted platform must not renumber it.
+//
+// Dedibox private addressing is RPN, so the provider reports no private IP.
+// Allocating a fresh one for a machine that already has one would change the
+// address of a running node — and every etcd endpoint, every entry in
+// machine_hosts and the private VIP are derived from those addresses.
+func TestResolvePrivateIP_KeepsTheAddressANodeAlreadyHas(t *testing.T) {
+	prev := &node.Node{Network: node.Network{PrivateIP: "192.168.0.4"}}
+
+	got, err := resolvePrivateIP(provisioner.ServerOutput{}, prev, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "192.168.0.4", got,
+		"an adopted node keeps its private IP; allocating a new one renumbers a live platform")
+}
+
+func TestResolvePrivateIP_PrefersWhatTheProviderReports(t *testing.T) {
+	prev := &node.Node{Network: node.Network{PrivateIP: "192.168.0.4"}}
+	got, err := resolvePrivateIP(
+		provisioner.ServerOutput{PrivateIP: "10.1.2.3"}, prev, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "10.1.2.3", got)
+}
+
+// What no provider reports must survive a rewrite. disks is the one that
+// would hurt most: storage_cluster_disk_count is summed from it, so losing it
+// tells Ceph the cluster has no disks.
+func TestMergePreserved_KeepsWhatTheProviderCannotKnow(t *testing.T) {
+	prev := &node.Node{
+		Zones:   []string{"platform.foundation.storage.kv"},
+		Machine: "Pro-4-L",
+		Disks:   []string{"/dev/nvme0n1", "/dev/nvme1n1", "/dev/nvme2n1"},
+		Labels:  map[string]string{"rack": "A1"},
+		Network: node.Network{
+			PrivateIP:     "192.168.0.4",
+			FailoverIP:    "203.0.113.90",
+			PublicMAC:     "a0:00:00:00:00:01",
+			PrivateMAC:    "a0:00:00:00:00:02",
+			PublicGateway: "203.0.113.11",
+			PublicPrefix:  24,
+		},
+		ProviderMetadata: node.ProviderMetadata{ServerID: "1234567"},
+	}
+
+	// What a provider that reports only an address and an id would give us.
+	fresh := nodeFromServer(
+		provisioner.ServerOutput{Hostname: "example-prod-1234567-control", PublicIP: "203.0.113.19"},
+		provisioner.PoolSpec{Name: "storage", Zones: nil},
+		"192.168.0.4",
+	)
+	mergePreserved(fresh, prev)
+
+	assert.Equal(t, prev.Disks, fresh.Disks, "disks drive storage_cluster_disk_count")
+	assert.Equal(t, prev.Labels, fresh.Labels)
+	assert.Equal(t, "203.0.113.90", fresh.Network.FailoverIP)
+	assert.Equal(t, "a0:00:00:00:00:01", fresh.Network.PublicMAC)
+	assert.Equal(t, "a0:00:00:00:00:02", fresh.Network.PrivateMAC)
+	assert.Equal(t, "203.0.113.11", fresh.Network.PublicGateway)
+	assert.Equal(t, 24, fresh.Network.PublicPrefix)
+	assert.Equal(t, "1234567", fresh.ProviderMetadata.ServerID)
+	assert.Equal(t, "Pro-4-L", fresh.Machine)
+
+	// Zones fall back to the file when the pool does not carry them, and the
+	// k8s labels are rebuilt from them.
+	assert.Equal(t, prev.Zones, fresh.Zones)
+	assert.Equal(t, "true", fresh.K8sLabels["platform.foundation.storage.kv"])
+
+	// And what the provider DOES know still wins.
+	assert.Equal(t, "203.0.113.19", fresh.Network.PublicIP)
+}
+
+// A genuinely new machine has no previous file, and merging must cope with
+// that rather than panic.
+func TestMergePreserved_NoPreviousFile(t *testing.T) {
+	fresh := nodeFromServer(
+		provisioner.ServerOutput{Hostname: "h", PublicIP: "1.2.3.4"},
+		provisioner.PoolSpec{Name: "p", Zones: []string{"z"}},
+		"10.0.0.2",
+	)
+	mergePreserved(fresh, nil)
+	assert.Equal(t, "1.2.3.4", fresh.Network.PublicIP)
+	assert.Empty(t, fresh.Disks)
+}
+
+func TestLoadExistingNode(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "n1.yaml"),
+		[]byte("hostname: n1\nnetwork:\n  private_ip: 192.168.0.9\ndisks:\n  - /dev/sda\n"), 0o644))
+
+	got := loadExistingNode(dir, "n1")
+	require.NotNil(t, got)
+	assert.Equal(t, "192.168.0.9", got.Network.PrivateIP)
+	assert.Equal(t, []string{"/dev/sda"}, got.Disks)
+
+	assert.Nil(t, loadExistingNode(dir, "absent"), "a missing file is not an error")
+	assert.Nil(t, loadExistingNode(dir, ""), "an empty hostname is not a file")
 }
