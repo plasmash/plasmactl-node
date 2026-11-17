@@ -201,8 +201,11 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 		ExistingNodes:     existingNodes,
 	}
 
-	// Create provisioner manager (workdir: .plasma/provision/<envName>/)
-	mgr, err := provisioner.NewManager(p.Name, p.DryRun, p.AutoApprove)
+	// One port, two engines: OpenTofu for providers that have real Terraform
+	// resources, the Dedibox API for Dedibox, which has none. The action does
+	// not branch on provider — see provisioner.EngineKindFor.
+	kind := provisioner.EngineKindFor(config.Provider)
+	mgr, err := provisioner.NewEngine(p.Name, config, p.DryRun, p.AutoApprove)
 	if err != nil {
 		return fmt.Errorf("failed to create provisioner: %w", err)
 	}
@@ -212,47 +215,52 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 		}
 	}()
 
-	// Clean stale state — import blocks in HCL are the sole source of truth
-	if err := mgr.CleanState(); err != nil {
-		return fmt.Errorf("failed to clean provisioning state: %w", err)
+	p.Term().Info().Printfln("Preparing (%s)...", kind)
+	if err := mgr.Prepare(ctx, config); err != nil {
+		return err
+	}
+	if wd := mgr.WorkDir(); wd != "" {
+		p.Term().Info().Printfln("Generated: %s/main.tf", wd)
 	}
 
-	p.Term().Info().Printfln("Generating HCL configuration...")
-
-	// Generate HCL
-	if err := mgr.GenerateHCL(config); err != nil {
-		return fmt.Errorf("failed to generate HCL: %w", err)
-	}
-
-	p.Term().Info().Printfln("Generated: %s/main.tf", mgr.GetWorkDir())
-
-	// Initialize
-	p.Term().Info().Println("Initializing provisioner...")
-	if err := mgr.Init(ctx); err != nil {
-		return fmt.Errorf("provisioner init failed: %w", err)
-	}
-
-	// Plan
 	p.Term().Info().Println("Planning changes...")
-	hasChanges, err := mgr.Plan(ctx)
+	sum, err := mgr.Plan(ctx)
 	if err != nil {
 		return fmt.Errorf("provisioner plan failed: %w", err)
 	}
 
-	if !hasChanges {
+	if text, terr := mgr.PlanText(ctx); terr == nil && text != "" {
+		p.Term().Info().Println(text)
+	} else if terr != nil {
+		p.Log().Warn("could not render the plan text", "error", terr)
+	}
+
+	if err := checkPlanIsAdditive(sum); err != nil {
+		for _, d := range sum.Deletes {
+			p.Term().Error().Printfln("  would DESTROY %s", d.Address)
+		}
+		for _, r := range sum.Replacements {
+			p.Term().Error().Printfln("  would REPLACE %s", r.Address)
+		}
+		return err
+	}
+
+	if sum.Adds == 0 && sum.Changes == 0 {
 		p.Term().Info().Println("No changes needed")
 		return nil
 	}
 
 	if p.DryRun {
 		p.Term().Warning().Println("Dry run - skipping apply")
-		p.Term().Info().Printfln("Review the plan at: %s", mgr.GetWorkDir())
+		if wd := mgr.WorkDir(); wd != "" {
+			p.Term().Info().Printfln("Review the plan at: %s", wd)
+		}
 		return nil
 	}
 
 	// Confirm if not auto-approve
 	if !p.AutoApprove {
-		p.Term().Warning().Println("This will provision infrastructure (incurring costs)")
+		p.Term().Warning().Printfln("This will provision %d machine(s) and incur costs", sum.Adds)
 		p.Term().Warning().Print("Do you want to apply these changes? [y/N]: ")
 		reader := bufio.NewReader(os.Stdin)
 		answer, _ := reader.ReadString('\n')
@@ -271,7 +279,7 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 
 	// Get outputs and generate node files
 	p.Term().Info().Println("Generating node files...")
-	servers, err := mgr.GetOutputs(ctx)
+	servers, err := mgr.Outputs(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get provisioning outputs: %w", err)
 	}
@@ -307,24 +315,7 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 		// Resolve zone list from pool
 		pool := poolsByName[server.Pool]
 
-		n := &node.Node{
-			Hostname: server.Hostname,
-			Zones:    pool.Zones,
-			Machine:  server.Machine,
-			Network: node.Network{
-				PublicIP:   server.PublicIP,
-				FailoverIP: server.FailoverIP,
-				PrivateIP:  privateIP,
-				PrivateMAC: server.PrivateMAC,
-			},
-			ProviderMetadata: node.ProviderMetadata{
-				ServerID: server.ServerID,
-				Zone:     server.Zone,
-				Region:   server.Region,
-				Machine:  server.Machine,
-			},
-		}
-		n.AddZoneLabels()
+		n := nodeFromServer(server, pool, privateIP)
 
 		nodeFile := filepath.Join(nodesDir, server.Hostname+".yaml")
 		data, err := yaml.Marshal(n)
@@ -648,4 +639,55 @@ func (p *Provision) showProvisionImpact(pools []provisioner.PoolSpec) {
 			}
 		}
 	}
+}
+
+// checkPlanIsAdditive refuses a plan that would take something away.
+//
+// node:provision adds capacity. A destroy or a replace here does not mean
+// "the user asked for less"; it means the inputs disagree with reality —
+// typically a node file whose provider_metadata.server_id no longer matches a
+// live machine. Asking for confirmation would be offering to break a running
+// platform on a typo, so this stops instead. node:destroy exists for
+// removals.
+func checkPlanIsAdditive(sum *provisioner.PlanSummary) error {
+	if sum == nil {
+		return fmt.Errorf("provisioner returned no plan summary")
+	}
+	if sum.Destroys == 0 && sum.Replaces == 0 {
+		return nil
+	}
+	return fmt.Errorf(
+		"refusing to provision: the plan would destroy %d and replace %d existing resource(s).\n"+
+			"That is never what adding capacity looks like. Check that every node file's "+
+			"provider_metadata.server_id matches a live machine, then re-run",
+		sum.Destroys, sum.Replaces)
+}
+
+// nodeFromServer maps one provisioned server onto a node file.
+//
+// The zones come from the pool rather than from the provider: the provider
+// knows what it sold, the platform knows what the machine is for. Both MACs
+// are carried because os_flatcar's networkd stack keys its VLAN on them, so a
+// bare-metal node file without them cannot build its private network.
+func nodeFromServer(server provisioner.ServerOutput, pool provisioner.PoolSpec, privateIP string) *node.Node {
+	n := &node.Node{
+		Hostname: server.Hostname,
+		Zones:    pool.Zones,
+		Machine:  server.Machine,
+		Network: node.Network{
+			PublicIP:   server.PublicIP,
+			FailoverIP: server.FailoverIP,
+			PrivateIP:  privateIP,
+			PublicMAC:  server.PublicMAC,
+			PrivateMAC: server.PrivateMAC,
+		},
+		ProviderMetadata: node.ProviderMetadata{
+			ServerID: server.ServerID,
+			Zone:     server.Zone,
+			Region:   server.Region,
+			Machine:  server.Machine,
+		},
+	}
+	n.AddZoneLabels()
+	return n
 }

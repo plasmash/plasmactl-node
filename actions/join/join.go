@@ -12,9 +12,9 @@ import (
 	"github.com/launchrctl/keyring"
 	"github.com/launchrctl/launchr/pkg/action"
 	"github.com/plasmash/plasmactl-auth/pkg/auth"
-	"github.com/plasmash/plasmactl-platform/pkg/provisioner"
 	"github.com/plasmash/plasmactl-node/pkg/node"
 	nodeprov "github.com/plasmash/plasmactl-node/pkg/provisioner"
+	"github.com/plasmash/plasmactl-platform/pkg/provisioner"
 	"github.com/plasmash/plasmactl-platform/pkg/schema"
 	"gopkg.in/yaml.v3"
 )
@@ -54,11 +54,11 @@ type Join struct {
 	action.WithLogger
 	action.WithTerm
 
-	Keyring     keyring.Keyring
-	Platform    string
-	ServerID    string
-	Pool        string
-	Hostname    string
+	Keyring                keyring.Keyring
+	Platform               string
+	ServerID               string
+	Pool                   string
+	Hostname               string
 	DryRun                 bool
 	AutoApprove            bool
 	AllowDestructiveUpdate bool
@@ -206,6 +206,18 @@ func (j *Join) Execute() error {
 		SSHKeyID:          platform.Infrastructure.SSHKeyID,
 		ExistingNodes:     existingNodes,
 		ImportOnly:        true,
+	}
+
+	// node:join adopts existing machines into Terraform state by generating
+	// import blocks. On Dedibox there is no Terraform and nothing to import:
+	// the API is read directly, so node:provision already adopts what is
+	// there. Fail with that sentence rather than "no HCL template registered".
+	if provisioner.EngineKindFor(config.Provider) == provisioner.EngineDedibox {
+		return fmt.Errorf(
+			"node:join does not apply to Dedibox (metal_provider %q).\n"+
+				"There is no Terraform state to import into: node:provision reads the "+
+				"account directly and adopts every machine your node files name",
+			config.Provider)
 	}
 
 	mgr, err := provisioner.NewManager(j.Platform, j.DryRun, j.AutoApprove)
