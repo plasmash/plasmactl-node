@@ -105,7 +105,7 @@ def convert(repo, env):
             "disks": [],                              # provider only
             "provider_metadata": {
                 "server_id": m.group("sid"),
-                "provider": "scaleway",
+                "provider": "scaleway_dedibox",
             },
             "_v1": {"role_in_name": m.group("role"), "env_in_name": m.group("env")},
         })

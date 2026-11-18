@@ -17,7 +17,8 @@ import (
 func TestProviderRouting(t *testing.T) {
 	assert.Equal(t, provisioner.EngineDedibox, provisioner.EngineKindFor("scaleway"),
 		"every v1 platform says metal_provider: scaleway and every one of those machines is a Dedibox")
-	assert.Equal(t, provisioner.EngineTofu, provisioner.EngineKindFor("elastic_metal"))
+	assert.Equal(t, provisioner.EngineDedibox, provisioner.EngineKindFor("scaleway_dedibox"))
+	assert.Equal(t, provisioner.EngineTofu, provisioner.EngineKindFor("scaleway_elastic_metal"))
 	assert.Equal(t, provisioner.EngineTofu, provisioner.EngineKindFor("ovh"))
 }
 
