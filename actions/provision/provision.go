@@ -111,6 +111,12 @@ func poolsToSpecs(pools map[string]schema.Pool) []provisioner.PoolSpec {
 			Zones:   pool.Zones,
 			Machine: pool.Machine,
 			Count:   pool.Count,
+			// Declared facts, for providers that cannot discover them. On
+			// libvirt a domain with a static address has no DHCP lease, so
+			// nothing reports its address, and a failover IP is bound to a
+			// MAC before the domain exists.
+			MAC: pool.MAC,
+			IP:  pool.IP,
 		})
 	}
 	return specs
@@ -206,6 +212,11 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 		Image:             platform.Infrastructure.Image,
 		SSHKeyID:          platform.Infrastructure.SSHKeyID,
 		ExistingNodes:     existingNodes,
+		// Hypervisor providers: a storage pool the host already has, and the
+		// bridge or network a domain attaches to. Neither is created by the
+		// provisioner - see schema.Infrastructure.
+		Pool:      platform.Infrastructure.Pool,
+		Interface: platform.Infrastructure.Interface,
 	}
 
 	// One port, two engines: OpenTofu for providers that have real Terraform

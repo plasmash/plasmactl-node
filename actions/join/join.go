@@ -488,6 +488,8 @@ func poolsToSpecs(pools map[string]schema.Pool) []provisioner.PoolSpec {
 			Zones:   p.Zones,
 			Machine: p.Machine,
 			Count:   p.Count,
+			MAC:     p.MAC,
+			IP:      p.IP,
 		})
 	}
 	return specs
