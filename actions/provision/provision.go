@@ -160,6 +160,13 @@ func resolveProvisionCreds(ctx context.Context, platform schema.Platform, platfo
 			return provisioner.ProviderConfig{}, err
 		}
 		return provisioner.ProviderConfig{APIToken: tok}, nil
+	case platform.Infrastructure.MetalProvider == "libvirt":
+		// libvirt is a hypervisor, not a vendor: the whole connection is the
+		// URI, which infrastructure.zone carries, and there is no account to
+		// authenticate against. Without this case a correctly configured
+		// libvirt platform stops at "no credentials configured for platform",
+		// which is the one thing it can never have.
+		return provisioner.ProviderConfig{}, nil
 	default:
 		return provisioner.ProviderConfig{}, fmt.Errorf("no credentials configured for platform %q", platform.Name)
 	}
