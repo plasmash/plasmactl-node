@@ -7,7 +7,7 @@ require (
 	github.com/launchrctl/launchr v0.23.0
 	github.com/plasmash/plasmactl-auth v0.1.0
 	github.com/plasmash/plasmactl-component v1.3.0
-	github.com/plasmash/plasmactl-platform v1.8.0
+	github.com/plasmash/plasmactl-platform v1.9.0
 	github.com/plasmash/plasmactl-zone v1.2.0
 	github.com/stretchr/testify v1.11.1
 	gopkg.in/yaml.v3 v3.0.1
@@ -132,8 +132,3 @@ require (
 
 // Resolve ambiguous import for genproto split modules
 replace google.golang.org/genproto => google.golang.org/genproto v0.0.0-20241007155032-5fefd90f89a9
-
-// TEMPORARY, for local verification only — remove before release.
-// The two-engine Engine port lives in plasmactl-platform and is not released
-// yet. Without this, the node side cannot compile against v1.8.0.
-replace github.com/plasmash/plasmactl-platform => ../plasmactl-platform
