@@ -69,6 +69,22 @@ func (d *Destroy) Execute() error {
 		return nil
 	}
 
+	// Dedibox is not driven by Terraform, so `tofu destroy` here would run
+	// against an empty state: it would destroy nothing and report success,
+	// while the machines kept billing. Refuse instead of lying.
+	//
+	// Releasing a Dedibox is a resiliation, not a teardown, and the
+	// provisioner deliberately has no delete call: a provisioner that cannot
+	// delete cannot delete by accident.
+	if provisioner.EngineKindFor(platform.Infrastructure.MetalProvider) == provisioner.EngineDedibox {
+		return fmt.Errorf(
+			"node:destroy does not support Dedibox (metal_provider %q).\n"+
+				"Dedibox servers are released by cancelling their subscription, which this "+
+				"tool will not do on your behalf. Do it in the Scaleway console, then remove "+
+				"the node files",
+			platform.Infrastructure.MetalProvider)
+	}
+
 	// Confirm destruction
 	if !d.Force {
 		d.Term().Warning().Printfln("This will DESTROY all infrastructure for environment %q", d.Name)

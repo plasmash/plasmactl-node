@@ -6,18 +6,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
+	"sort"
 	"strings"
 
 	"github.com/launchrctl/keyring"
 	"github.com/launchrctl/launchr/pkg/action"
 	"github.com/plasmash/plasmactl-auth/pkg/auth"
 	"github.com/plasmash/plasmactl-node/internal/allocator"
-	"github.com/plasmash/plasmactl-platform/pkg/provisioner"
 	"github.com/plasmash/plasmactl-node/pkg/node"
 	"github.com/plasmash/plasmactl-platform/pkg/dns"
 	"github.com/plasmash/plasmactl-platform/pkg/graph"
+	"github.com/plasmash/plasmactl-platform/pkg/provisioner"
 	"github.com/plasmash/plasmactl-platform/pkg/schema"
 	"gopkg.in/yaml.v3"
 )
@@ -112,6 +111,12 @@ func poolsToSpecs(pools map[string]schema.Pool) []provisioner.PoolSpec {
 			Zones:   pool.Zones,
 			Machine: pool.Machine,
 			Count:   pool.Count,
+			// Declared facts, for providers that cannot discover them. On
+			// libvirt a domain with a static address has no DHCP lease, so
+			// nothing reports its address, and a failover IP is bound to a
+			// MAC before the domain exists.
+			MAC: pool.MAC,
+			IP:  pool.IP,
 		})
 	}
 	return specs
@@ -161,6 +166,13 @@ func resolveProvisionCreds(ctx context.Context, platform schema.Platform, platfo
 			return provisioner.ProviderConfig{}, err
 		}
 		return provisioner.ProviderConfig{APIToken: tok}, nil
+	case platform.Infrastructure.MetalProvider == "libvirt":
+		// libvirt is a hypervisor, not a vendor: the whole connection is the
+		// URI, which infrastructure.zone carries, and there is no account to
+		// authenticate against. Without this case a correctly configured
+		// libvirt platform stops at "no credentials configured for platform",
+		// which is the one thing it can never have.
+		return provisioner.ProviderConfig{}, nil
 	default:
 		return provisioner.ProviderConfig{}, fmt.Errorf("no credentials configured for platform %q", platform.Name)
 	}
@@ -176,7 +188,10 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 		return err
 	}
 
-	existingNodes := p.scanExistingNodes(nodesDir, pools)
+	existingNodes, err := p.scanExistingNodes(nodesDir, pools)
+	if err != nil {
+		return err
+	}
 	if len(existingNodes) > 0 {
 		p.Term().Info().Printfln("Found %d existing nodes to import", len(existingNodes))
 	}
@@ -197,10 +212,18 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 		Image:             platform.Infrastructure.Image,
 		SSHKeyID:          platform.Infrastructure.SSHKeyID,
 		ExistingNodes:     existingNodes,
+		// Hypervisor providers: a storage pool the host already has, and the
+		// bridge or network a domain attaches to. Neither is created by the
+		// provisioner - see schema.Infrastructure.
+		Pool:      platform.Infrastructure.Pool,
+		Interface: platform.Infrastructure.Interface,
 	}
 
-	// Create provisioner manager (workdir: .plasma/provision/<envName>/)
-	mgr, err := provisioner.NewManager(p.Name, p.DryRun, p.AutoApprove)
+	// One port, two engines: OpenTofu for providers that have real Terraform
+	// resources, the Dedibox API for Dedibox, which has none. The action does
+	// not branch on provider — see provisioner.EngineKindFor.
+	kind := provisioner.EngineKindFor(config.Provider)
+	mgr, err := provisioner.NewEngine(p.Name, config, p.DryRun, p.AutoApprove)
 	if err != nil {
 		return fmt.Errorf("failed to create provisioner: %w", err)
 	}
@@ -210,47 +233,52 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 		}
 	}()
 
-	// Clean stale state — import blocks in HCL are the sole source of truth
-	if err := mgr.CleanState(); err != nil {
-		return fmt.Errorf("failed to clean provisioning state: %w", err)
+	p.Term().Info().Printfln("Preparing (%s)...", kind)
+	if err := mgr.Prepare(ctx, config); err != nil {
+		return err
+	}
+	if wd := mgr.WorkDir(); wd != "" {
+		p.Term().Info().Printfln("Generated: %s/main.tf", wd)
 	}
 
-	p.Term().Info().Printfln("Generating HCL configuration...")
-
-	// Generate HCL
-	if err := mgr.GenerateHCL(config); err != nil {
-		return fmt.Errorf("failed to generate HCL: %w", err)
-	}
-
-	p.Term().Info().Printfln("Generated: %s/main.tf", mgr.GetWorkDir())
-
-	// Initialize
-	p.Term().Info().Println("Initializing provisioner...")
-	if err := mgr.Init(ctx); err != nil {
-		return fmt.Errorf("provisioner init failed: %w", err)
-	}
-
-	// Plan
 	p.Term().Info().Println("Planning changes...")
-	hasChanges, err := mgr.Plan(ctx)
+	sum, err := mgr.Plan(ctx)
 	if err != nil {
 		return fmt.Errorf("provisioner plan failed: %w", err)
 	}
 
-	if !hasChanges {
+	if text, terr := mgr.PlanText(ctx); terr == nil && text != "" {
+		p.Term().Info().Println(text)
+	} else if terr != nil {
+		p.Log().Warn("could not render the plan text", "error", terr)
+	}
+
+	if err := checkPlanIsAdditive(sum); err != nil {
+		for _, d := range sum.Deletes {
+			p.Term().Error().Printfln("  would DESTROY %s", d.Address)
+		}
+		for _, r := range sum.Replacements {
+			p.Term().Error().Printfln("  would REPLACE %s", r.Address)
+		}
+		return err
+	}
+
+	if sum.Adds == 0 && sum.Changes == 0 {
 		p.Term().Info().Println("No changes needed")
 		return nil
 	}
 
 	if p.DryRun {
 		p.Term().Warning().Println("Dry run - skipping apply")
-		p.Term().Info().Printfln("Review the plan at: %s", mgr.GetWorkDir())
+		if wd := mgr.WorkDir(); wd != "" {
+			p.Term().Info().Printfln("Review the plan at: %s", wd)
+		}
 		return nil
 	}
 
 	// Confirm if not auto-approve
 	if !p.AutoApprove {
-		p.Term().Warning().Println("This will provision infrastructure (incurring costs)")
+		p.Term().Warning().Printfln("This will provision %d machine(s) and incur costs", sum.Adds)
 		p.Term().Warning().Print("Do you want to apply these changes? [y/N]: ")
 		reader := bufio.NewReader(os.Stdin)
 		answer, _ := reader.ReadString('\n')
@@ -269,7 +297,7 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 
 	// Get outputs and generate node files
 	p.Term().Info().Println("Generating node files...")
-	servers, err := mgr.GetOutputs(ctx)
+	servers, err := mgr.Outputs(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get provisioning outputs: %w", err)
 	}
@@ -293,36 +321,21 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 
 	// Generate node files
 	for _, server := range servers {
-		// Use provider-supplied private IP if available, otherwise allocate from CIDR
-		privateIP := server.PrivateIP
-		if privateIP == "" {
-			privateIP, err = ipAlloc.Allocate()
-			if err != nil {
-				return fmt.Errorf("failed to allocate private IP: %w", err)
-			}
+		// An adopted node already has a file, and that file holds things no
+		// provider reports: its disks, its resources, its labels, and above
+		// all its private IP. Read it before writing over it.
+		prev := loadExistingNode(nodesDir, server.Hostname)
+
+		privateIP, perr := resolvePrivateIP(server, prev, ipAlloc)
+		if perr != nil {
+			return perr
 		}
 
 		// Resolve zone list from pool
 		pool := poolsByName[server.Pool]
 
-		n := &node.Node{
-			Hostname: server.Hostname,
-			Zones:    pool.Zones,
-			Machine:  server.Machine,
-			Network: node.Network{
-				PublicIP:   server.PublicIP,
-				FailoverIP: server.FailoverIP,
-				PrivateIP:  privateIP,
-				PrivateMAC: server.PrivateMAC,
-			},
-			ProviderMetadata: node.ProviderMetadata{
-				ServerID: server.ServerID,
-				Zone:     server.Zone,
-				Region:   server.Region,
-				Machine:  server.Machine,
-			},
-		}
-		n.AddZoneLabels()
+		n := nodeFromServer(server, pool, privateIP)
+		mergePreserved(n, prev)
 
 		nodeFile := filepath.Join(nodesDir, server.Hostname+".yaml")
 		data, err := yaml.Marshal(n)
@@ -510,22 +523,26 @@ func resolveDNSCredsV2(ctx context.Context, platform schema.Platform, platformDi
 	}
 }
 
-// hostnameIndexRe matches the trailing numeric index from hostnames like "myenv-control-001"
-var hostnameIndexRe = regexp.MustCompile(`-(\d+)$`)
-
 // scanExistingNodes reads node YAML files from nodesDir and builds ExistingNode
-// entries for nodes that have a provider_metadata.server_id. This enables TF
-// import blocks to adopt existing resources without persistent state.
-func (p *Provision) scanExistingNodes(nodesDir string, pools []provisioner.PoolSpec) []provisioner.ExistingNode {
+// entries for the machines that already exist, so TF import blocks adopt them
+// instead of ordering replacements.
+//
+// The pool comes from the node's zones, never from its hostname. A platform
+// created under plasmactl v1 named its machines by hand, and the name does not
+// agree with the pool: a private v1 platform has example-prod-1234568-bastion in a pool
+// whose zones are ingress and mail, and example-dev-1234575-cognition on
+// cluster.control. actions/join already matches on zones; this used to parse
+// <envName>-<pool>-NNN and drop whatever did not fit the shape.
+//
+// And a node carrying a server id that cannot be placed is REFUSED, not
+// skipped. Dropping one silently removes it from ExistingNodes, which removes
+// its import block, which makes terraform plan to create a replacement for a
+// machine that is running. A node with no server id is a different case - it
+// has not been provisioned yet - and is reported and passed over.
+func (p *Provision) scanExistingNodes(nodesDir string, pools []provisioner.PoolSpec) ([]provisioner.ExistingNode, error) {
 	entries, err := os.ReadDir(nodesDir)
 	if err != nil {
-		return nil
-	}
-
-	// Build pool name lookup from hostname prefix pattern: <envName>-<pool>-NNN
-	poolNames := make(map[string]bool)
-	for _, pool := range pools {
-		poolNames[pool.Name] = true
+		return nil, nil
 	}
 
 	var existing []provisioner.ExistingNode
@@ -542,57 +559,71 @@ func (p *Provision) scanExistingNodes(nodesDir string, pools []provisioner.PoolS
 
 		// Only import nodes that have a provider server ID
 		if n.ProviderMetadata.ServerID == "" {
+			p.Term().Warning().Printfln(
+				"%s has no provider_metadata.server_id and will not be adopted", entry.Name())
 			continue
 		}
 
-		// Derive pool name and index from hostname: <envName>-<pool>-NNN
-		pool, index, ok := parseHostnamePool(n.Hostname, p.Name, poolNames)
-		if !ok {
-			p.Log().Debug("Cannot match node to pool", "hostname", n.Hostname)
-			continue
+		pool := poolForZones(n.Zones, pools)
+		if pool == "" {
+			return nil, fmt.Errorf(
+				"%s (%s, server %s) matches no pool: its zones are %v. "+
+					"It exists and cannot be placed, so provisioning would order a "+
+					"replacement for it rather than adopt it",
+				entry.Name(), n.Hostname, n.ProviderMetadata.ServerID, n.Zones)
 		}
 
 		existing = append(existing, provisioner.ExistingNode{
 			Pool:     pool,
-			Index:    index,
 			ImportID: n.ProviderMetadata.ServerID,
+			Hostname: n.Hostname,
 		})
 	}
 
-	return existing
+	// Index is positional inside its pool and must not move between runs, or an
+	// import block adopts a different machine than it did last time. Sorting on
+	// the server id gives an order that does not depend on filenames, on the
+	// directory, or on anything a human renamed. Same rule as actions/join.
+	sort.Slice(existing, func(i, j int) bool {
+		if existing[i].Pool != existing[j].Pool {
+			return existing[i].Pool < existing[j].Pool
+		}
+		return existing[i].ImportID < existing[j].ImportID
+	})
+	seen := make(map[string]int, len(pools))
+	for i := range existing {
+		existing[i].Index = seen[existing[i].Pool]
+		seen[existing[i].Pool]++
+	}
+
+	return existing, nil
 }
 
-// parseHostnamePool extracts pool name and 0-based index from a hostname.
-// Expected format: <envName>-<poolName>-NNN (e.g., "ski-dev-control-001")
-// Returns pool name, 0-based index, and whether parsing succeeded.
-func parseHostnamePool(hostname, envName string, validPools map[string]bool) (string, int, bool) {
-	prefix := envName + "-"
-	if !strings.HasPrefix(hostname, prefix) {
-		return "", 0, false
+// poolForZones returns the name of the pool whose zone set is exactly the
+// node's, or "" when none is. Exact rather than subset: two pools differing by
+// one zone are two different machines, and guessing between them is how an
+// import adopts the wrong server.
+func poolForZones(nodeZones []string, pools []provisioner.PoolSpec) string {
+	nodeSet := make(map[string]bool, len(nodeZones))
+	for _, z := range nodeZones {
+		nodeSet[z] = true
 	}
-
-	// Strip env prefix: "control-001"
-	rest := strings.TrimPrefix(hostname, prefix)
-
-	// Extract trailing index
-	match := hostnameIndexRe.FindStringSubmatch(rest)
-	if match == nil {
-		return "", 0, false
+	for _, pool := range pools {
+		if len(pool.Zones) != len(nodeSet) {
+			continue
+		}
+		ok := true
+		for _, z := range pool.Zones {
+			if !nodeSet[z] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return pool.Name
+		}
 	}
-
-	// Pool name is everything before the index
-	poolName := rest[:len(rest)-len(match[0])]
-	if !validPools[poolName] {
-		return "", 0, false
-	}
-
-	// Parse 1-based index → 0-based
-	idx, err := strconv.Atoi(match[1])
-	if err != nil || idx < 1 {
-		return "", 0, false
-	}
-
-	return poolName, idx - 1, true
+	return ""
 }
 
 // showProvisionImpact loads the platform graph and shows what components
@@ -627,5 +658,146 @@ func (p *Provision) showProvisionImpact(pools []provisioner.PoolSpec) {
 				p.Term().Printfln("      %s (%s)", e.To().Name, e.To().Kind)
 			}
 		}
+	}
+}
+
+// checkPlanIsAdditive refuses a plan that would take something away.
+//
+// node:provision adds capacity. A destroy or a replace here does not mean
+// "the user asked for less"; it means the inputs disagree with reality —
+// typically a node file whose provider_metadata.server_id no longer matches a
+// live machine. Asking for confirmation would be offering to break a running
+// platform on a typo, so this stops instead. node:destroy exists for
+// removals.
+func checkPlanIsAdditive(sum *provisioner.PlanSummary) error {
+	if sum == nil {
+		return fmt.Errorf("provisioner returned no plan summary")
+	}
+	if sum.Destroys == 0 && sum.Replaces == 0 {
+		return nil
+	}
+	return fmt.Errorf(
+		"refusing to provision: the plan would destroy %d and replace %d existing resource(s).\n"+
+			"That is never what adding capacity looks like. Check that every node file's "+
+			"provider_metadata.server_id matches a live machine, then re-run",
+		sum.Destroys, sum.Replaces)
+}
+
+// nodeFromServer maps one provisioned server onto a node file.
+//
+// The zones come from the pool rather than from the provider: the provider
+// knows what it sold, the platform knows what the machine is for. Both MACs
+// are carried because os_flatcar's networkd stack keys its VLAN on them, so a
+// bare-metal node file without them cannot build its private network.
+func nodeFromServer(server provisioner.ServerOutput, pool provisioner.PoolSpec, privateIP string) *node.Node {
+	n := &node.Node{
+		Hostname: server.Hostname,
+		Zones:    pool.Zones,
+		Machine:  server.Machine,
+		Network: node.Network{
+			PublicIP:   server.PublicIP,
+			FailoverIP: server.FailoverIP,
+			PrivateIP:  privateIP,
+			PublicMAC:  server.PublicMAC,
+			PrivateMAC: server.PrivateMAC,
+		},
+		ProviderMetadata: node.ProviderMetadata{
+			ServerID: server.ServerID,
+			Zone:     server.Zone,
+			Region:   server.Region,
+			Machine:  server.Machine,
+		},
+	}
+	n.AddZoneLabels()
+	return n
+}
+
+// loadExistingNode reads a node file if it is there. A missing or unreadable
+// file is not an error: it means this machine is new, which is the common case
+// for every node but an adopted one.
+func loadExistingNode(nodesDir, hostname string) *node.Node {
+	if hostname == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(nodesDir, hostname+".yaml"))
+	if err != nil {
+		return nil
+	}
+	var n node.Node
+	if err := yaml.Unmarshal(data, &n); err != nil {
+		return nil
+	}
+	return &n
+}
+
+// resolvePrivateIP decides a node's private address, in order:
+//
+//  1. what the provider reports, when it allocates private addressing itself;
+//  2. what the node file already says — and this is the load-bearing one.
+//     Dedibox private addressing is RPN, so the provider reports nothing, and
+//     allocating a fresh address for a machine that already has one would
+//     renumber a running node. Every etcd endpoint, every entry in
+//     machine_hosts and the private VIP are derived from these addresses;
+//  3. a new address from the CIDR, for a machine that is genuinely new.
+func resolvePrivateIP(server provisioner.ServerOutput, prev *node.Node, alloc *allocator.IPAllocator) (string, error) {
+	if server.PrivateIP != "" {
+		return server.PrivateIP, nil
+	}
+	if prev != nil && prev.Network.PrivateIP != "" {
+		return prev.Network.PrivateIP, nil
+	}
+	ip, err := alloc.Allocate()
+	if err != nil {
+		return "", fmt.Errorf("failed to allocate private IP: %w", err)
+	}
+	return ip, nil
+}
+
+// mergePreserved carries over the parts of an existing node file that no
+// provider can report, so re-running node:provision on an adopted platform
+// does not quietly drop them.
+//
+// disks is the one that would hurt most: storage_cluster_disk_count is summed
+// from it, so losing it tells Ceph the cluster has no disks.
+func mergePreserved(n *node.Node, prev *node.Node) {
+	if n == nil || prev == nil {
+		return
+	}
+	if len(n.Disks) == 0 {
+		n.Disks = prev.Disks
+	}
+	if len(n.Labels) == 0 {
+		n.Labels = prev.Labels
+	}
+	if n.Resources == (node.Resources{}) {
+		n.Resources = prev.Resources
+	}
+	if n.Network.FailoverIP == "" {
+		n.Network.FailoverIP = prev.Network.FailoverIP
+	}
+	if n.Network.PublicMAC == "" {
+		n.Network.PublicMAC = prev.Network.PublicMAC
+	}
+	if n.Network.PrivateMAC == "" {
+		n.Network.PrivateMAC = prev.Network.PrivateMAC
+	}
+	if n.Network.PublicIP == "" {
+		n.Network.PublicIP = prev.Network.PublicIP
+	}
+	if n.Network.PublicGateway == "" {
+		n.Network.PublicGateway = prev.Network.PublicGateway
+	}
+	if n.Network.PublicPrefix == 0 {
+		n.Network.PublicPrefix = prev.Network.PublicPrefix
+	}
+	if len(n.Zones) == 0 {
+		n.Zones = prev.Zones
+		n.AddZoneLabels()
+	}
+	if n.Machine == "" {
+		n.Machine = prev.Machine
+	}
+	if n.ProviderMetadata.ServerID == "" {
+		n.ProviderMetadata.ServerID = prev.ProviderMetadata.ServerID
 	}
 }
