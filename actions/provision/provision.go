@@ -82,7 +82,7 @@ func (p *Provision) Execute() error {
 		return fmt.Errorf("no pools configured (run: plasmactl platform:size %s --suggest)", p.Name)
 	}
 
-	pools := poolsToSpecs(platform.Pools)
+	pools := PoolsToSpecs(platform.Pools)
 
 	// Initialize result
 	p.result = &ProvisionResult{
@@ -102,8 +102,8 @@ func (p *Provision) Execute() error {
 	}
 }
 
-// poolsToSpecs converts platform.yaml pools to PoolSpecs.
-func poolsToSpecs(pools map[string]schema.Pool) []provisioner.PoolSpec {
+// PoolsToSpecs converts platform.yaml pools to PoolSpecs.
+func PoolsToSpecs(pools map[string]schema.Pool) []provisioner.PoolSpec {
 	var specs []provisioner.PoolSpec
 	for name, pool := range pools {
 		specs = append(specs, provisioner.PoolSpec{
@@ -179,24 +179,36 @@ func resolveProvisionCreds(ctx context.Context, platform schema.Platform, platfo
 }
 
 // provisionInfra provisions infrastructure using OpenTofu with the registered provider template
-func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, pools []provisioner.PoolSpec) error {
-	ctx := context.Background()
-
+// BuildProviderConfig assembles the ProviderConfig for this platform: it
+// resolves credentials and scans the node files for the resources the rendered
+// HCL must import.
+//
+// Exported because node:destroy needs exactly the config node:provision
+// builds. Destroying is not the mirror image of provisioning here: the engine
+// wipes OpenTofu state before every run and rebuilds it from the import blocks
+// the rendered HCL carries - removeStateFiles says the state "is recomputed
+// from provider APIs + import blocks on every run" - while `tofu destroy` does
+// not honour import blocks at all. So a destroy that never renders HCL and
+// never applies it runs against an EMPTY state: it destroys nothing and
+// reports success, which is the one thing a teardown must never do. Measured
+// on a libvirt platform on 2026-12-18, where the domain kept running while its
+// node file was deleted.
+func (p *Provision) BuildProviderConfig(ctx context.Context, nodesDir string, platform schema.Platform, pools []provisioner.PoolSpec) (provisioner.ProviderConfig, error) {
 	platformDir := filepath.Join("platforms", p.Name)
 	credsConfig, err := resolveProvisionCreds(ctx, platform, platformDir, p.Keyring)
 	if err != nil {
-		return err
+		return provisioner.ProviderConfig{}, err
 	}
 
 	existingNodes, err := p.scanExistingNodes(nodesDir, pools)
 	if err != nil {
-		return err
+		return provisioner.ProviderConfig{}, err
 	}
 	if len(existingNodes) > 0 {
 		p.Term().Info().Printfln("Found %d existing nodes to import", len(existingNodes))
 	}
 
-	config := provisioner.ProviderConfig{
+	return provisioner.ProviderConfig{
 		EnvName:           p.Name,
 		Pools:             pools,
 		Provider:          platform.Infrastructure.MetalProvider,
@@ -217,6 +229,15 @@ func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, po
 		// provisioner - see schema.Infrastructure.
 		Pool:      platform.Infrastructure.Pool,
 		Interface: platform.Infrastructure.Interface,
+	}, nil
+}
+
+func (p *Provision) provisionInfra(nodesDir string, platform schema.Platform, pools []provisioner.PoolSpec) error {
+	ctx := context.Background()
+
+	config, err := p.BuildProviderConfig(ctx, nodesDir, platform, pools)
+	if err != nil {
+		return err
 	}
 
 	// One port, two engines: OpenTofu for providers that have real Terraform

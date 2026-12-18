@@ -8,6 +8,7 @@ import (
 
 	"github.com/launchrctl/keyring"
 	"github.com/launchrctl/launchr/pkg/action"
+	"github.com/plasmash/plasmactl-node/actions/provision"
 	"github.com/plasmash/plasmactl-platform/pkg/provisioner"
 	"github.com/plasmash/plasmactl-platform/pkg/schema"
 	"gopkg.in/yaml.v3"
@@ -98,6 +99,31 @@ func (d *Destroy) Execute() error {
 
 	ctx := context.Background()
 
+	// The config node:provision builds, for the reason BuildProviderConfig
+	// gives: a destroy needs the import blocks that only a rendered HCL
+	// carries, or it runs against an empty state and destroys nothing.
+	// ImportOnly keeps generation to what already exists - a teardown creates
+	// nothing on its way to deleting everything.
+	p := &provision.Provision{Keyring: d.Keyring, Name: d.Name}
+	p.SetLogger(d.Log())
+	p.SetTerm(d.Term())
+	config, err := p.BuildProviderConfig(ctx, nodesDir, platform, provision.PoolsToSpecs(platform.Pools))
+	if err != nil {
+		return err
+	}
+	config.ImportOnly = true
+
+	// Nothing to adopt means nothing to destroy. Refuse rather than report a
+	// success that deletes the node files of machines which keep running -
+	// the same reasoning the Dedibox guard above gives, for the same reason.
+	if len(config.ExistingNodes) == 0 {
+		return fmt.Errorf(
+			"no node file under %s carries an importable identity, so OpenTofu has nothing "+
+				"to adopt and would destroy nothing while reporting success. Node files left "+
+				"untouched",
+			nodesDir)
+	}
+
 	// Create provisioner manager
 	mgr, err := provisioner.NewManager(d.Name, false, true)
 	if err != nil {
@@ -109,10 +135,20 @@ func (d *Destroy) Execute() error {
 		}
 	}()
 
-	// Initialize
-	d.Term().Info().Println("Initializing provisioner...")
+	// Adopt first. The engine wipes state before every run, so the resources
+	// have to be imported into a fresh state before anything can be destroyed.
+	d.Term().Info().Printfln("Adopting %d existing node(s) into state...", len(config.ExistingNodes))
+	if err := mgr.CleanState(); err != nil {
+		return fmt.Errorf("failed to clean provisioning state: %w", err)
+	}
+	if err := mgr.GenerateHCL(config); err != nil {
+		return fmt.Errorf("failed to generate HCL: %w", err)
+	}
 	if err := mgr.Init(ctx); err != nil {
 		return fmt.Errorf("provisioner init failed: %w", err)
+	}
+	if err := mgr.Apply(ctx); err != nil {
+		return fmt.Errorf("failed to adopt existing infrastructure: %w", err)
 	}
 
 	// Destroy
