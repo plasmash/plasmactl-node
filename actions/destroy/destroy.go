@@ -147,6 +147,31 @@ func (d *Destroy) Execute() error {
 	if err := mgr.Init(ctx); err != nil {
 		return fmt.Errorf("provisioner init failed: %w", err)
 	}
+
+	// CHECK ONE: can this be destroyed at all?
+	//
+	// OpenTofu evaluates an import block at PLAN time, so a plan against an
+	// identity the hypervisor does not know fails without touching anything.
+	// That makes a plan the pre-flight: it answers "is what the node file
+	// names actually there" for free, and it answers it before the node file
+	// can be deleted.
+	//
+	// Why it matters more than it looks: the node file is the ONLY record of
+	// how to reach a machine. Destroying nothing and then deleting the file
+	// leaves a running domain that no plasmactl verb can address any more -
+	// not destroy, not join without its uuid - and the only way back is virsh
+	// by hand. Measured 2026-12-21.
+	if _, err := mgr.Plan(ctx); err != nil {
+		return fmt.Errorf(
+			"refusing to destroy: the identity a node file under %s declares cannot be "+
+				"resolved on the hypervisor, so there is nothing to adopt and a destroy "+
+				"would delete node files while their machines keep running. Either the "+
+				"server_id is stale - the domain was replaced and carries a new uuid, which "+
+				"`node:join <uuid>` adopts - or the machine is already gone and the node "+
+				"files can be removed by hand. Node files left untouched: %w",
+			nodesDir, err)
+	}
+
 	if err := mgr.Apply(ctx); err != nil {
 		return fmt.Errorf("failed to adopt existing infrastructure: %w", err)
 	}
@@ -155,6 +180,25 @@ func (d *Destroy) Execute() error {
 	d.Term().Info().Println("Destroying infrastructure...")
 	if err := mgr.Destroy(ctx); err != nil {
 		return fmt.Errorf("provisioner destroy failed: %w", err)
+	}
+
+	// CHECK TWO: did it actually go?
+	//
+	// Destroy returning nil says the engine thinks it succeeded, not that the
+	// machine is gone - and until this was added, that was the whole of the
+	// evidence behind "Infrastructure destroyed" and the deletion of every
+	// node file that followed.
+	//
+	// The check re-renders the same import blocks against a wiped state and
+	// plans. Note the INVERTED reading, which is the part worth saying out
+	// loud: a plan that FAILS is the good outcome, because it means the
+	// identity no longer resolves. A plan that succeeds means the object is
+	// still there and the engine was wrong.
+	//
+	// Read-only on purpose: plan, never apply. A teardown that has already
+	// run should not be able to create anything on its way to proving it ran.
+	if err := d.verifyGone(ctx, mgr, config); err != nil {
+		return err
 	}
 
 	d.Term().Success().Println("Infrastructure destroyed")
@@ -183,4 +227,34 @@ func (d *Destroy) Execute() error {
 	}
 
 	return nil
+}
+
+// verifyGone re-plans the import blocks for everything the destroy was meant to
+// remove and reports an error if any of them still resolves. See CHECK TWO for
+// why a planning failure is the success case here.
+func (d *Destroy) verifyGone(ctx context.Context, mgr *provisioner.Manager, config provisioner.ProviderConfig) error {
+	d.Term().Info().Println("Checking the infrastructure is really gone...")
+
+	if err := mgr.CleanState(); err != nil {
+		return fmt.Errorf("could not wipe state before verifying the destroy: %w", err)
+	}
+	if err := mgr.GenerateHCL(config); err != nil {
+		return fmt.Errorf("could not render the import blocks used to verify the destroy: %w", err)
+	}
+	if err := mgr.Init(ctx); err != nil {
+		return fmt.Errorf("could not initialise the provisioner to verify the destroy: %w", err)
+	}
+
+	if _, err := mgr.Plan(ctx); err != nil {
+		// The identity does not resolve any more: that is what gone looks like.
+		d.Log().Debug("post-destroy import no longer resolves, which is the expected outcome", "error", err)
+		d.Term().Info().Println("  \u2713 nothing answers to the destroyed identities any more")
+		return nil
+	}
+
+	return fmt.Errorf(
+		"destroy reported success but the infrastructure still answers: the identities the " +
+			"node files declare STILL import cleanly, so at least one machine is running. " +
+			"Node files left untouched - deleting them would leave a domain no plasmactl " +
+			"verb can reach. Inspect the hypervisor before retrying")
 }
