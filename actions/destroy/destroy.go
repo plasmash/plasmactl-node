@@ -163,12 +163,20 @@ func (d *Destroy) Execute() error {
 	// by hand. Measured 2026-12-21.
 	if _, err := mgr.Plan(ctx); err != nil {
 		return fmt.Errorf(
-			"refusing to destroy: the identity a node file under %s declares cannot be "+
+			"refusing to destroy: something a node file under %s points at cannot be "+
 				"resolved on the hypervisor, so there is nothing to adopt and a destroy "+
-				"would delete node files while their machines keep running. Either the "+
-				"server_id is stale - the domain was replaced and carries a new uuid, which "+
-				"`node:join <uuid>` adopts - or the machine is already gone and the node "+
-				"files can be removed by hand. Node files left untouched: %w",
+				"would delete node files while their machines keep running. The error "+
+				"below NAMES the resource that failed - read it before reading this, "+
+				"because a destroy adopts the domain AND each of its volumes, and any one "+
+				"of them is enough to stop here:\n"+
+				"  - a VOLUME, typically the ignition one: the node predates the current "+
+				"provisioning template and its pool holds the older layout. Measured "+
+				"2026-12-21 on a node still carrying a cloud-init seed.iso.\n"+
+				"  - the DOMAIN: its server_id is stale, the machine having been replaced "+
+				"and carrying a new uuid, which `node:join <uuid>` adopts.\n"+
+				"  - everything: the machine is already gone and the node files can be "+
+				"removed by hand.\n"+
+				"Node files left untouched: %w",
 			nodesDir, err)
 	}
 
