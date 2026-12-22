@@ -957,8 +957,8 @@ github.com/plasmash/plasmactl-component v1.3.0 h1:MuHDMUl5OQgFtcM1mM3J7TwzXA6jsR
 github.com/plasmash/plasmactl-component v1.3.0/go.mod h1:1ADKbxgtjr9AJwFxn3DEgxf+jyNy2gBMSRKIYH8vvGo=
 github.com/plasmash/plasmactl-model v1.8.0 h1:kBvZJkv9sOLtVApIFhcSJ052PwEhGLY1Xjuh7+czSH4=
 github.com/plasmash/plasmactl-model v1.8.0/go.mod h1:8t2f9uUs5Ub3qfAK3cl+37fIfDvCjBBQXRMJwmsC+Fk=
-github.com/plasmash/plasmactl-platform v1.9.0 h1:lVd5EjnqXvcNbMXh4XCvtsP8MtYnO2pGIWqsaQNU6Sw=
-github.com/plasmash/plasmactl-platform v1.9.0/go.mod h1:aC8AwtIkbc0GHjTiTUnHwaQO5Xp/GuKIEQizZXlvszw=
+github.com/plasmash/plasmactl-platform v1.12.0 h1:euSW+3ox1NWdbBF8m60AmzhEfr425QO96piBiqECyJ4=
+github.com/plasmash/plasmactl-platform v1.12.0/go.mod h1:aC8AwtIkbc0GHjTiTUnHwaQO5Xp/GuKIEQizZXlvszw=
 github.com/plasmash/plasmactl-zone v1.2.0 h1:SThEy83s21T1eVMGadjvZAKFZvOMVIEHwqhjS/T8yz8=
 github.com/plasmash/plasmactl-zone v1.2.0/go.mod h1:53Yc2uZhi27/zThTgL7sM0Y4dMTT85txYkUlz5Uy9wk=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=

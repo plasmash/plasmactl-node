@@ -723,6 +723,11 @@ func nodeFromServer(server provisioner.ServerOutput, pool provisioner.PoolSpec, 
 			PrivateMAC: server.PrivateMAC,
 		},
 		ProviderMetadata: node.ProviderMetadata{
+			// Provider was dropped here while ServerOutput has carried it all
+			// along, so a libvirt node file said WHAT it was made of and never
+			// WHO made it - and a reader could not tell a libvirt node from a
+			// manual one without guessing from the shape of server_id.
+			Provider: server.Provider,
 			ServerID: server.ServerID,
 			Zone:     server.Zone,
 			Region:   server.Region,
