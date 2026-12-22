@@ -7,7 +7,7 @@ require (
 	github.com/launchrctl/launchr v0.23.0
 	github.com/plasmash/plasmactl-auth v0.1.0
 	github.com/plasmash/plasmactl-component v1.3.0
-	github.com/plasmash/plasmactl-platform v1.9.0
+	github.com/plasmash/plasmactl-platform v1.12.0
 	github.com/plasmash/plasmactl-zone v1.2.0
 	github.com/stretchr/testify v1.11.1
 	gopkg.in/yaml.v3 v3.0.1
